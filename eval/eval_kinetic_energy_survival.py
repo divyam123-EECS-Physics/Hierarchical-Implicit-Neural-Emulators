@@ -21,6 +21,12 @@ import scipy.io
 import torch
 from tqdm import tqdm
 
+from eval.ke_horizon import (
+    HORIZONS,
+    assert_not_short_cache,
+    resolve_cache,
+    stem_max as horizon_stem_max,
+)
 from util.py2d import Omega2Psi, Psi2UV, initialize_wavenumbers_rfft2
 
 DEFAULT_ROLLOUT_NPZ = Path(
@@ -57,8 +63,9 @@ def parse_args() -> argparse.Namespace:
         "--ref-cache",
         type=Path,
         default=None,
-        help="Defaults to <save-dir>/reference_kinetic_energy.npz",
+        help="Defaults to <save-dir>/reference_kinetic_energy.npz, or the _long sibling for --horizon long",
     )
+    p.add_argument("--horizon", choices=HORIZONS, default="short")
     return p.parse_args()
 
 
@@ -107,8 +114,15 @@ def mat_path_for_stem(stem: int) -> Path:
 
 
 def load_or_build_reference(
-    ref_cache: Path, Kx_t, Ky_t, invKsq_t, device: torch.device
+    ref_cache: Path,
+    Kx_t,
+    Ky_t,
+    invKsq_t,
+    device: torch.device,
+    stem_min: int = REF_STEM_MIN,
+    stem_max: int = REF_STEM_MAX,
 ) -> tuple[np.ndarray, float, float]:
+    expected = np.arange(stem_min, stem_max + 1, dtype=np.int64)
     if ref_cache.is_file():
         cache = np.load(ref_cache)
         energies = np.asarray(cache["energies"], dtype=np.float64)
@@ -116,11 +130,10 @@ def load_or_build_reference(
         mu = float(cache["mu_E"])
         sigma = float(cache["sigma_E"])
         print(f"loaded cache {ref_cache}  n={energies.size}  mu={mu:.6g} sigma={sigma:.6g}")
-        expected = np.arange(REF_STEM_MIN, REF_STEM_MAX + 1, dtype=np.int64)
         assert stems.shape == expected.shape and np.array_equal(stems, expected)
         return energies, mu, sigma
 
-    stems = np.arange(REF_STEM_MIN, REF_STEM_MAX + 1, dtype=np.int64)
+    stems = expected.copy()
     energies = np.empty(stems.size, dtype=np.float64)
     buf: list[np.ndarray] = []
     idx0 = 0
@@ -140,6 +153,8 @@ def load_or_build_reference(
 
     mu = float(energies.mean())
     sigma = float(energies.std(ddof=0))
+    if int(stem_max) != REF_STEM_MAX:
+        assert_not_short_cache(ref_cache)
     os.makedirs(ref_cache.parent, exist_ok=True)
     np.savez_compressed(
         ref_cache,
@@ -147,8 +162,8 @@ def load_or_build_reference(
         stems=stems,
         mu_E=np.asarray(mu),
         sigma_E=np.asarray(sigma),
-        stem_min=np.asarray(REF_STEM_MIN, dtype=np.int64),
-        stem_max=np.asarray(REF_STEM_MAX, dtype=np.int64),
+        stem_min=np.asarray(stem_min, dtype=np.int64),
+        stem_max=np.asarray(stem_max, dtype=np.int64),
     )
     print(f"wrote {ref_cache}  n={energies.size}  mu={mu:.6g} sigma={sigma:.6g}")
     return energies, mu, sigma
@@ -183,15 +198,20 @@ def main() -> None:
     args = parse_args()
     rollout_npz = args.rollout_npz
     save_dir = args.save_dir if args.save_dir is not None else rollout_npz.parent
-    ref_cache = (
-        args.ref_cache
-        if args.ref_cache is not None
-        else save_dir / "reference_kinetic_energy.npz"
+    ref_stem_min = REF_STEM_MIN
+    ref_stem_max = horizon_stem_max(args.horizon)
+    ref_cache = resolve_cache(
+        args.ref_cache,
+        args.horizon,
+        save_dir / "reference_kinetic_energy.npz",
     )
     out_npz = save_dir / "kinetic_energy_survival.npz"
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"host={os.uname().nodename} device={device} save_dir={save_dir}")
+    print(
+        f"host={os.uname().nodename} device={device} horizon={args.horizon} "
+        f"ref_stems={ref_stem_min}..{ref_stem_max} ref_cache={ref_cache} save_dir={save_dir}"
+    )
     assert rollout_npz.is_file(), f"missing {rollout_npz}"
     os.makedirs(save_dir, exist_ok=True)
 
@@ -267,7 +287,13 @@ def main() -> None:
     print("cross-check OK")
 
     ref_energies, mu_E, sigma_E = load_or_build_reference(
-        ref_cache, Kx_t, Ky_t, invKsq_t, device
+        ref_cache,
+        Kx_t,
+        Ky_t,
+        invKsq_t,
+        device,
+        stem_min=ref_stem_min,
+        stem_max=ref_stem_max,
     )
     lo = mu_E - SIGMA_MULT * sigma_E
     hi = mu_E + SIGMA_MULT * sigma_E
@@ -351,8 +377,9 @@ def main() -> None:
         norm=np.asarray(norm),
         every_nth_field=np.asarray(every_nth_field, dtype=np.int64),
         sigma_mult=np.asarray(SIGMA_MULT),
-        ref_stem_min=np.asarray(REF_STEM_MIN, dtype=np.int64),
-        ref_stem_max=np.asarray(REF_STEM_MAX, dtype=np.int64),
+        ref_stem_min=np.asarray(ref_stem_min, dtype=np.int64),
+        ref_stem_max=np.asarray(ref_stem_max, dtype=np.int64),
+        horizon=np.asarray(args.horizon),
         ref_n=np.asarray(ref_energies.size, dtype=np.int64),
         ref_outside_4sigma=np.asarray(outside_4, dtype=np.int64),
         ref_outside_5sigma=np.asarray(outside_5, dtype=np.int64),

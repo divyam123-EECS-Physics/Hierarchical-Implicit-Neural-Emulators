@@ -39,6 +39,13 @@ import scipy.io
 import torch
 from torch.nn import functional as F
 
+from eval.ke_horizon import (
+    HORIZONS,
+    K5_SHORT_CACHE,
+    SHORT_STEM_MAX,
+    resolve_cache,
+    stem_max as horizon_stem_max,
+)
 from eval.eval_jacobian_manual_mse import load_kept_paths
 from eval.eval_jacobian_manual_mse_plus import load_model as load_l2
 from eval.eval_ke_long_rollout import choose_ics
@@ -91,9 +98,16 @@ def parse_args() -> argparse.Namespace:
         default=Path("/global/homes/d/divyam/TACSLAB/k5_data"),
     )
     p.add_argument(
+        "--horizon",
+        choices=HORIZONS,
+        default="short",
+        help="short checks the 10000..105000 cache. long checks 10000..416680. --n-steps stays 100 unless set.",
+    )
+    p.add_argument(
         "--high-ref",
         type=Path,
-        default=Path("/pscratch/sd/d/divyam/hine_runs/k5/reference_kinetic_energy.npz"),
+        default=None,
+        help="Short default is the k5 cache. Long uses reference_kinetic_energy_long.npz beside it.",
     )
     p.add_argument(
         "--save-dir",
@@ -129,7 +143,11 @@ def load_omega(root: Path, stem: int) -> np.ndarray:
     return omega
 
 
-def load_high_reference(path: Path) -> tuple[np.ndarray, np.ndarray, float, float]:
+def load_high_reference(
+    path: Path,
+    stem_min: int = REF_STEM_MIN,
+    stem_max: int = REF_STEM_MAX,
+) -> tuple[np.ndarray, np.ndarray, float, float]:
     if not path.is_file():
         raise FileNotFoundError(path)
     with np.load(path) as z:
@@ -137,30 +155,36 @@ def load_high_reference(path: Path) -> tuple[np.ndarray, np.ndarray, float, floa
         stems = np.asarray(z["stems"], dtype=np.int64)
         mu = float(np.asarray(z["mu_E"]))
         sigma = float(np.asarray(z["sigma_E"]))
-    expected = np.arange(REF_STEM_MIN, REF_STEM_MAX + 1, dtype=np.int64)
+    expected = np.arange(stem_min, stem_max + 1, dtype=np.int64)
     if stems.shape != expected.shape or not np.array_equal(stems, expected):
-        raise ValueError(f"{path} stems are not {REF_STEM_MIN}..{REF_STEM_MAX} inclusive")
+        raise ValueError(f"{path} stems are not {stem_min}..{stem_max} inclusive")
     if energies.shape != expected.shape:
         raise ValueError(f"{path} energies shape {energies.shape}")
     return energies, stems, mu, sigma
 
 
 def select_ics(
-    eval_dir: str, every: int, n_ics: int, n_steps: int
+    eval_dir: str,
+    every: int,
+    n_ics: int,
+    n_steps: int,
+    stem_limit: int = SHORT_STEM_MAX,
 ) -> tuple[np.ndarray, np.ndarray, list[int], list[str]]:
     """Same choose_ics / load_kept_paths(mod) path as the 100k rollout.
 
-    An initial condition is kept only when every future lead stem exists in the
-    eval set. Frames are never invented.
+    Initial conditions are chosen from stems <= 105000 so the ten ICs stay
+    fixed after the evaluation directory grows. A lead is available only when
+    its stem exists and is within stem_limit. Frames are never invented.
     """
-    kept = load_kept_paths(eval_dir, every, "mod")
+    listed = load_kept_paths(eval_dir, every, "mod")
+    kept = [item for item in listed if int(item[0]) <= SHORT_STEM_MAX]
     ic_index_all = choose_ics(len(kept), n_ics)
     stems_all = [int(kept[int(i)][0]) for i in ic_index_all]
     if stems_all != list(EXPECTED_ICS):
         raise RuntimeError(
             f"choose_ics stems {stems_all} do not match the 100k set {list(EXPECTED_ICS)}"
         )
-    kept_stems = {int(stem) for stem, _ in kept}
+    kept_stems = {int(stem) for stem, _ in listed if int(stem) <= stem_limit}
     paths = {int(stem): path for stem, path in kept}
     usable_index: list[int] = []
     usable_stems: list[int] = []
@@ -212,8 +236,9 @@ def build_latent_reference(
     device: torch.device,
     batch: int,
     workers: int,
+    stem_max: int = REF_STEM_MAX,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    stems = np.arange(REF_STEM_MIN, REF_STEM_MAX + 1, dtype=np.int64)
+    stems = np.arange(REF_STEM_MIN, stem_max + 1, dtype=np.int64)
     n_levels = len(latent_res)
     if save_path.is_file():
         with np.load(save_path) as z:
@@ -269,7 +294,7 @@ def build_latent_reference(
         ds_factors=np.asarray(ds_factors, dtype=np.int64),
         img_size=np.asarray(IMG_SIZE, dtype=np.int64),
         stem_min=np.asarray(REF_STEM_MIN, dtype=np.int64),
-        stem_max=np.asarray(REF_STEM_MAX, dtype=np.int64),
+        stem_max=np.asarray(stem_max, dtype=np.int64),
         downsample=np.asarray(
             "F.avg_pool2d kernel_size=stride=img_size/latent_res (FutureINNPlus._pool_seq)"
         ),
@@ -475,7 +500,11 @@ def main() -> None:
         flush=True,
     )
 
-    high_energies, high_stems, high_mu, high_sigma = load_high_reference(args.high_ref)
+    ref_stem_max = horizon_stem_max(args.horizon)
+    args.high_ref = resolve_cache(args.high_ref, args.horizon, K5_SHORT_CACHE)
+    high_energies, high_stems, high_mu, high_sigma = load_high_reference(
+        args.high_ref, stem_max=ref_stem_max
+    )
     print(
         f"high-res reference mu_E={high_mu:.8g} sigma_E={high_sigma:.8g} n={high_energies.size}",
         flush=True,
@@ -493,7 +522,11 @@ def main() -> None:
     )
 
     ic_index, ic_stems, ic_paths, dropped = select_ics(
-        args.eval_dir, args.every_nth_field, args.n_ics, args.n_steps
+        args.eval_dir,
+        args.every_nth_field,
+        args.n_ics,
+        args.n_steps,
+        stem_limit=ref_stem_max,
     )
     print(
         f"using {ic_stems.tolist()} dropped={dropped} "
@@ -518,14 +551,20 @@ def main() -> None:
     if rel > 1e-4:
         raise RuntimeError(f"high-res KE does not match the k5 reference (rel={rel})")
 
+    lat_name = (
+        "latent_reference_kinetic_energy_long.npz"
+        if args.horizon == "long"
+        else "latent_reference_kinetic_energy.npz"
+    )
     lat_energies, lat_stems, lat_mu, lat_sigma = build_latent_reference(
         args.data_root,
-        save_dir / "latent_reference_kinetic_energy.npz",
+        save_dir / lat_name,
         latent_res,
         ds_factors,
         device,
         args.ref_batch,
         args.load_workers,
+        stem_max=ref_stem_max,
     )
     for level, (res, ds) in enumerate(zip(latent_res, ds_factors)):
         print(

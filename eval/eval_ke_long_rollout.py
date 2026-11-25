@@ -26,6 +26,12 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
+from eval.ke_horizon import (
+    HORIZONS,
+    SHORT_STEM_MAX,
+    default_free_steps,
+    resolve_cache,
+)
 from eval.eval_ablation_mse import load_ablation_model
 from eval.eval_jacobian_manual_mse import load_kept_paths, load_model as load_l3
 from eval.eval_jacobian_manual_mse_plus import load_model as load_l2
@@ -48,8 +54,24 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--save-dir", required=True)
     p.add_argument("--eval-dir", default="/global/homes/d/divyam/TACSLAB/eval")
-    p.add_argument("--ref-cache", type=Path, default=DEFAULT_REF)
-    p.add_argument("--n-steps", type=int, default=100_000)
+    p.add_argument(
+        "--horizon",
+        choices=HORIZONS,
+        default="short",
+        help="short: 100000 steps from stems <= 105000. long: 62336 steps, still from those stems, so both wavenumbers stop at stem 416680.",
+    )
+    p.add_argument(
+        "--ref-cache",
+        type=Path,
+        default=None,
+        help="Short default is the paper cache. Long uses reference_kinetic_energy_long.npz beside it.",
+    )
+    p.add_argument(
+        "--n-steps",
+        type=int,
+        default=None,
+        help="Overrides the horizon default (100000 short, 62336 long).",
+    )
     p.add_argument("--n-ics", type=int, default=10)
     p.add_argument("--every-nth-field", type=int, default=5)
     p.add_argument("--norm", type=float, default=10.0)
@@ -201,8 +223,11 @@ def plot_one(save_dir, lead, energies, s_ar, mu, sigma, kind) -> None:
 
 def main() -> None:
     args = parse_args()
+    if args.n_steps is None:
+        args.n_steps = default_free_steps(args.horizon)
     if args.n_steps < 1:
         raise ValueError(f"n-steps must be >= 1, got {args.n_steps}")
+    args.ref_cache = resolve_cache(args.ref_cache, args.horizon, DEFAULT_REF)
     device = torch.device(
         args.device if args.device != "cuda" or torch.cuda.is_available() else "cpu"
     )
@@ -210,10 +235,11 @@ def main() -> None:
     save_dir.mkdir(parents=True, exist_ok=True)
     mu, sigma = load_reference(args.ref_cache)
     kept = load_kept_paths(args.eval_dir, args.every_nth_field, "mod")
+    kept = [item for item in kept if int(item[0]) <= SHORT_STEM_MAX]
     ic_index = choose_ics(len(kept), args.n_ics)
     ic_stem = np.asarray([kept[int(i)][0] for i in ic_index], dtype=np.int64)
     print(
-        f"kind={args.kind} n_steps={args.n_steps} n_ics={args.n_ics} "
+        f"kind={args.kind} horizon={args.horizon} n_steps={args.n_steps} n_ics={args.n_ics} "
         f"eval_kept={len(kept)} stems={ic_stem.tolist()} "
         f"mu={mu:.6g} sigma={sigma:.6g} device={device}"
     )

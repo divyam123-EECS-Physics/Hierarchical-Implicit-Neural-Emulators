@@ -28,6 +28,7 @@ from eval.eval_jacobian_manual_mse import load_kept_paths, load_model as load_l3
 from fno_baseline import FNO2d
 from eval.eval_jacobian_manual_mse_plus import load_model as load_l2
 from eval.eval_kinetic_energy_survival import mat_path_for_stem
+from eval.ke_horizon import HORIZONS, stem_max as horizon_stem_max
 
 STEM_MIN = 10000
 STEM_MAX = 105000
@@ -42,7 +43,13 @@ def parse_args() -> argparse.Namespace:
         "--span",
         choices=["eval", "full"],
         default="eval",
-        help="eval: one directory. full: train+validation+eval stems 10000..105000.",
+        help="eval: one directory, capped at the horizon stem. full: train+validation+eval from 10000 through that stem.",
+    )
+    p.add_argument(
+        "--horizon",
+        choices=HORIZONS,
+        default="short",
+        help="short stops at stem 105000. long stops both wavenumbers at stem 416680.",
     )
     p.add_argument("--save-dir", required=True)
     p.add_argument("--every-nth-field", type=int, default=5)
@@ -53,14 +60,14 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-def full_series_paths(every: int, align: str) -> list[tuple[int, str]]:
+def full_series_paths(every: int, align: str, stem_max: int = STEM_MAX) -> list[tuple[int, str]]:
     if every < 1:
         raise ValueError(f"every-nth-field must be >= 1, got {every}")
     if align == "mod":
         start = STEM_MIN + (every - (STEM_MIN % every)) % every
-        stems = range(start, STEM_MAX + 1, every)
+        stems = range(start, stem_max + 1, every)
     elif align == "positional":
-        stems = range(STEM_MIN, STEM_MAX + 1, every)
+        stems = range(STEM_MIN, stem_max + 1, every)
     else:
         raise ValueError(f"align must be positional or mod, got {align}")
     kept: list[tuple[int, str]] = []
@@ -203,16 +210,19 @@ def main() -> None:
     )
     os.makedirs(args.save_dir, exist_ok=True)
 
+    limit = horizon_stem_max(args.horizon)
     if args.span == "full":
-        kept_all = full_series_paths(args.every_nth_field, args.align)
+        kept_all = full_series_paths(args.every_nth_field, args.align, limit)
     else:
         kept_all = load_kept_paths(args.eval_dir, args.every_nth_field, args.align)
+        kept_all = [item for item in kept_all if int(item[0]) <= limit]
     if args.start_index < 0 or args.start_index >= len(kept_all):
         raise ValueError(f"start-index {args.start_index} out of range for {len(kept_all)} frames")
     kept = kept_all[args.start_index :]
 
     print(
-        f"kind={args.kind} span={args.span} align={args.align} start_index={args.start_index} "
+        f"kind={args.kind} horizon={args.horizon} span={args.span} align={args.align} "
+        f"stem_max={limit} start_index={args.start_index} "
         f"first_stem={kept[0][0]} last_stem={kept[-1][0]} n_kept={len(kept)} device={device}"
     )
 

@@ -20,6 +20,12 @@ import scipy.io
 import torch
 from tqdm import tqdm
 
+from ke_horizon import (
+    HORIZONS,
+    assert_not_short_cache,
+    resolve_cache,
+    stem_max as horizon_stem_max,
+)
 from eval_kinetic_energy_survival import (
     EVAL_DIR,
     IMG_SIZE,
@@ -55,12 +61,22 @@ def parse_args() -> argparse.Namespace:
         "--ref-cache",
         type=Path,
         default=None,
-        help="Defaults to <save-dir>/reference_kinetic_energy.npz",
+        help="Defaults to <save-dir>/reference_kinetic_energy.npz, or the _long sibling for --horizon long",
     )
+    p.add_argument("--horizon", choices=HORIZONS, default="short")
     return p.parse_args()
 
 
-def load_or_build_reference(ref_cache: Path, Kx_t, Ky_t, invKsq_t, device):
+def load_or_build_reference(
+    ref_cache: Path,
+    Kx_t,
+    Ky_t,
+    invKsq_t,
+    device,
+    stem_min: int = REF_STEM_MIN,
+    stem_max: int = REF_STEM_MAX,
+):
+    expected = np.arange(stem_min, stem_max + 1, dtype=np.int64)
     if ref_cache.is_file():
         cache = np.load(ref_cache)
         energies = np.asarray(cache["energies"], dtype=np.float64)
@@ -68,11 +84,10 @@ def load_or_build_reference(ref_cache: Path, Kx_t, Ky_t, invKsq_t, device):
         mu = float(cache["mu_E"])
         sigma = float(cache["sigma_E"])
         print(f"loaded cache {ref_cache}  n={energies.size}  mu={mu:.6g} sigma={sigma:.6g}")
-        expected = np.arange(REF_STEM_MIN, REF_STEM_MAX + 1, dtype=np.int64)
         assert stems.shape == expected.shape and np.array_equal(stems, expected)
         return energies, mu, sigma
 
-    stems = np.arange(REF_STEM_MIN, REF_STEM_MAX + 1, dtype=np.int64)
+    stems = expected.copy()
     energies = np.empty(stems.size, dtype=np.float64)
     buf: list[np.ndarray] = []
     idx0 = 0
@@ -92,6 +107,8 @@ def load_or_build_reference(ref_cache: Path, Kx_t, Ky_t, invKsq_t, device):
 
     mu = float(energies.mean())
     sigma = float(energies.std(ddof=0))
+    if int(stem_max) != REF_STEM_MAX:
+        assert_not_short_cache(ref_cache)
     os.makedirs(ref_cache.parent, exist_ok=True)
     np.savez_compressed(
         ref_cache,
@@ -108,10 +125,12 @@ def main() -> None:
     args = parse_args()
     rollout_npz = args.rollout_npz
     save_dir = args.save_dir if args.save_dir is not None else rollout_npz.parent
-    ref_cache = (
-        args.ref_cache
-        if args.ref_cache is not None
-        else save_dir / "reference_kinetic_energy.npz"
+    ref_stem_min = REF_STEM_MIN
+    ref_stem_max = horizon_stem_max(args.horizon)
+    ref_cache = resolve_cache(
+        args.ref_cache,
+        args.horizon,
+        save_dir / "reference_kinetic_energy.npz",
     )
     out_npz = save_dir / "kinetic_energy_survival.npz"
 
@@ -160,7 +179,13 @@ def main() -> None:
     assert rel < 1e-5
 
     ref_energies, mu_E, sigma_E = load_or_build_reference(
-        ref_cache, Kx_t, Ky_t, invKsq_t, device
+        ref_cache,
+        Kx_t,
+        Ky_t,
+        invKsq_t,
+        device,
+        stem_min=ref_stem_min,
+        stem_max=ref_stem_max,
     )
     lo = mu_E - SIGMA_MULT * sigma_E
     hi = mu_E + SIGMA_MULT * sigma_E
