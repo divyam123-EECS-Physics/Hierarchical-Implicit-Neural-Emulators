@@ -54,7 +54,27 @@ SAVE_DIR = Path("/pscratch/sd/d/divyam/hine_runs/k5/l2/stem96085_gt_frames")
 ENERGY = Path("/pscratch/sd/d/divyam/hine_runs/k5/l2/stem96085_to_data_end/energy.npz")
 ZIP_PATH = Path("/global/homes/d/divyam/stem96085_gt_frames_plots.zip")
 IC_STEM = 96085
-LEADS = (50000, 56126, 56127, 56128, 60000, 65814, 65815, 65816, 67000)
+LEADS = (
+    30000,
+    42000,
+    50000,
+    52000,
+    56126,
+    56127,
+    56128,
+    58000,
+    60000,
+    62000,
+    63000,
+    64500,
+    65500,
+    65814,
+    65815,
+    65816,
+    67000,
+    71000,
+    75000,
+)
 K_SPEC = 5
 N_PROBES = 32
 HORIZONS = (1, 2, 4)
