@@ -683,13 +683,27 @@ def stack_mode(mode: str) -> None:
     payload = {"leads": leads, "stems": stems, "mode": np.asarray(mode)}
     keys = sorted({key for row in traces for key in row if key not in {"complete", "lead", "stem", "mode"}})
     for key in keys:
-        payload[key] = np.stack([np.asarray(row[key]) for row in traces])
+        samples = []
+        for row in traces:
+            if key in row:
+                samples.append(np.asarray(row[key]))
+            else:
+                ref = next(np.asarray(item[key]) for item in traces if key in item)
+                samples.append(np.full_like(ref, np.nan, dtype=np.float64))
+        payload[key] = np.stack(samples)
     np.savez_compressed(out / "traces.npz", **payload)
     consist = _rows(mode, "consistency")
     body = {"leads": leads, "stems": stems, "mode": np.asarray(mode)}
     keys = sorted({key for row in consist for key in row if key not in {"complete", "lead", "stem", "mode"}})
     for key in keys:
-        body[key] = np.stack([np.asarray(row[key]) for row in consist])
+        samples = []
+        for row in consist:
+            if key in row:
+                samples.append(np.asarray(row[key]))
+            else:
+                ref = next(np.asarray(item[key]) for item in consist if key in item)
+                samples.append(np.full_like(ref, np.nan, dtype=np.result_type(ref, np.float64)))
+        body[key] = np.stack(samples)
     np.savez_compressed(out / "consistency_ops.npz", **body)
     checks = _rows(mode, "checks")
     np.savez_compressed(
@@ -788,26 +802,33 @@ def plot_mode(mode: str) -> None:
             _scalar_panel(out / f"{found}.png", leads, values, f"{mode}: {expression}", expression)
     with np.load(ROOT / mode / "consistency_ops.npz") as stored:
         leads = stored["leads"]
+        labels = {
+            "DAD": r"$DAD^{+}$",
+            "CD": r"$CD^{+}$",
+            "DB_I": r"$DB-I_M$",
+            "DB_next_CD": r"$(DB_{n+1}-I_M)C_n D^{+}$",
+        }
         for name in COARSE_OPS:
+            label = labels[name]
             _spectrum_panel(
                 out / f"{name}_eigs.png",
                 leads,
                 np.abs(stored[f"{name}_eigenvalues"]),
-                f"{mode}: {name} eigenvalues",
+                f"{mode}: {label} eigenvalues",
                 r"$|\lambda|$",
             )
             _spectrum_panel(
                 out / f"{name}_sv.png",
                 leads,
                 stored[f"{name}_singular_values"],
-                f"{mode}: {name} singular values",
+                f"{mode}: {label} singular values",
                 "singular value",
             )
             _scalar_panel(
                 out / f"{name}_image_norm.png",
                 leads,
                 stored[f"{name}_image_norm"],
-                f"{mode}: {name} on d_n",
+                f"{mode}: {label} applied to $d_n$",
                 r"$\|op\, d_n\|$",
             )
     print(f"[plot] {mode} {out}", flush=True)
@@ -861,6 +882,30 @@ def plot_compare() -> None:
         fig.suptitle(f"stem 96085 matched leads: {title}")
         fig.savefig(out / f"compare_{dns_name.replace('.npz', '')}.png", dpi=140, bbox_inches="tight")
         plt.close(fig)
+    with np.load(DNS_DIR / "traces.npz") as dns, np.load(ROOT / "prediction" / "traces.npz") as pred, np.load(
+        ROOT / "consistency" / "traces.npz"
+    ) as cons:
+        names = [
+            name
+            for name in dns.files
+            if name in pred.files and name in cons.files and np.asarray(dns[name]).ndim == 1
+        ]
+        expressions = {f"{prefix}_{key}": expression for prefix, rows in (("cat", gt.CAT_PLOTS), ("sp", gt.SP_PLOTS), ("fb", gt.FB_PLOTS)) for key, _short, expression in rows}
+        for name in names:
+            series = [
+                _match(dns["leads"], dns[name], wanted),
+                _match(pred["leads"], pred[name], wanted),
+                _match(cons["leads"], cons[name], wanted),
+            ]
+            fig, axes = plt.subplots(1, 3, figsize=(14.5, 4.2), sharey=True)
+            for ax, values, label in zip(axes, series, ("DNS", "prediction", "consistency")):
+                _lead_axis(ax, wanted)
+                ax.plot(np.arange(len(wanted), dtype=float), np.asarray(values, dtype=np.float64), marker="o", ms=3, lw=0.9)
+            title = expressions.get(name, name)
+            axes[0].set_ylabel(title)
+            fig.suptitle(f"stem 96085 matched leads: {title}")
+            fig.savefig(out / f"compare_{name}.png", dpi=140, bbox_inches="tight")
+            plt.close(fig)
     print(f"[plot] compare {out}", flush=True)
 
 
